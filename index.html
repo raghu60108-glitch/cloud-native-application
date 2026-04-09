@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CarbonShift — Carbon-Aware Kubernetes Scheduler</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+<style>
+/* ---- Reset & base ---- */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg:       #0f172a;
+  --surface:  #1e293b;
+  --surface2: #0f1f35;
+  --border:   #1e3a5f;
+  --green:    #22c55e;
+  --amber:    #f59e0b;
+  --red:      #ef4444;
+  --blue:     #3b82f6;
+  --purple:   #8b5cf6;
+  --text:     #e2e8f0;
+  --muted:    #94a3b8;
+  --mono:     'Courier New', monospace;
+}
+body { background: var(--bg); color: var(--text); font-family: system-ui, sans-serif;
+       font-size: 14px; line-height: 1.6; }
+a { color: var(--blue); }
+
+/* ---- Layout ---- */
+.page    { max-width: 1400px; margin: 0 auto; padding: 0 1.5rem 3rem; }
+.section { margin-top: 1.5rem; }
+.grid-4  { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px; }
+.grid-2  { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px; }
+@media (max-width: 900px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 600px) { .grid-4, .grid-2 { grid-template-columns: 1fr; } }
+
+/* ---- Header ---- */
+header {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+  padding: 1rem 1.5rem; background: var(--surface); border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 10;
+}
+.logo { font-size: 1.3rem; font-weight: 700; letter-spacing: -0.5px; color: var(--green); }
+.logo span { color: var(--text); font-weight: 400; }
+.live-badge {
+  display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted);
+}
+.pulse {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--green);
+  animation: pulse 2s ease-in-out infinite;
+}
+@keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.4;transform:scale(0.7)} }
+.region-badge {
+  background: #0d2f1a; color: var(--green); border: 1px solid #1a5c2e;
+  padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 600;
+  font-family: var(--mono);
+}
+#clock { font-family: var(--mono); font-size: 13px; color: var(--muted); }
+
+/* ---- Cards ---- */
+.card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 1rem 1.25rem;
+}
+.metric-card { padding: 1rem; }
+.metric-card .label { font-size: 11px; color: var(--muted); text-transform: uppercase;
+                       letter-spacing: 0.08em; margin-bottom: 6px; }
+.metric-card .value { font-size: 28px; font-weight: 700; font-family: var(--mono);
+                       transition: color 0.4s; }
+.metric-card .sub   { font-size: 11px; color: var(--muted); margin-top: 4px; }
+.c-green  { color: var(--green) !important; }
+.c-amber  { color: var(--amber) !important; }
+.c-red    { color: var(--red)   !important; }
+.c-blue   { color: var(--blue)  !important; }
+.c-purple { color: var(--purple)!important; }
+
+/* ---- Controls panel ---- */
+.controls-grid { display: grid; grid-template-columns: repeat(3, 1fr) auto auto; gap: 16px;
+                  align-items: end; flex-wrap: wrap; }
+@media (max-width: 900px) { .controls-grid { grid-template-columns: 1fr 1fr; } }
+.ctrl-group label { display: block; font-size: 11px; color: var(--muted);
+                     text-transform: uppercase; letter-spacing: 0.07em; margin-bottom: 6px; }
+.ctrl-group .ctrl-row { display: flex; align-items: center; gap: 8px; }
+.ctrl-group input[type=range] { flex: 1; accent-color: var(--green); cursor: pointer; }
+.ctrl-group .ctrl-val { font-family: var(--mono); font-size: 13px; font-weight: 600;
+                          min-width: 52px; text-align: right; color: var(--text); }
+button {
+  padding: 8px 16px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text); cursor: pointer; font-size: 13px;
+  transition: background 0.15s, border-color 0.15s;
+}
+button:hover { background: #1e3a5f; border-color: var(--blue); }
+button.danger:hover { background: #3b1a1a; border-color: var(--red); }
+button.active { background: #1a3d23; border-color: var(--green); color: var(--green); }
+
+/* ---- Charts ---- */
+.chart-wrap { position: relative; width: 100%; height: 260px; }
+
+/* ---- Region table ---- */
+.rtable { width: 100%; border-collapse: collapse; font-size: 13px; }
+.rtable th { padding: 8px 12px; text-align: left; color: var(--muted); font-weight: 500;
+              font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em;
+              border-bottom: 1px solid var(--border); }
+.rtable td { padding: 10px 12px; border-bottom: 1px solid #162032; }
+.rtable tr.active-row td { background: #0d2f1a; }
+.rtable tr:last-child td { border-bottom: none; }
+.badge { display: inline-flex; align-items: center; gap: 4px;
+          padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600; }
+.badge.ok   { background: #0d2f1a; color: var(--green); }
+.badge.no   { background: #2a1616; color: var(--red); }
+.badge.live { background: #0d2035; color: var(--blue); }
+.badge.mock { background: #1e1e2e; color: var(--muted); }
+
+/* ---- Migration log ---- */
+.log-scroll { max-height: 260px; overflow-y: auto; font-family: var(--mono); font-size: 12px; }
+.log-entry  { display: flex; gap: 12px; padding: 8px 0; border-bottom: 1px solid #162032;
+               align-items: flex-start; }
+.log-entry:last-child { border-bottom: none; }
+.log-ts    { color: var(--muted); white-space: nowrap; }
+.log-arrow { color: var(--green); }
+.log-delta { margin-left: auto; text-align: right; white-space: nowrap; }
+
+/* ---- Section header ---- */
+.sec-header { display: flex; align-items: center; justify-content: space-between;
+               margin-bottom: 10px; }
+.sec-title  { font-size: 12px; font-weight: 600; text-transform: uppercase;
+               letter-spacing: 0.08em; color: var(--muted); }
+.sec-dot    { width: 6px; height: 6px; border-radius: 50%; background: var(--green);
+               display: inline-block; margin-right: 6px; }
+
+/* ---- Status bar ---- */
+.status-bar { background: var(--surface2); border-top: 1px solid var(--border);
+               padding: 6px 1.5rem; font-size: 11px; color: var(--muted);
+               display: flex; gap: 20px; flex-wrap: wrap; position: sticky; bottom: 0; }
+</style>
+</head>
+<body>
+
+<!-- ===================== HEADER ===================== -->
+<header>
+  <div class="logo">Carbon<span>Shift</span></div>
+  <div class="live-badge">
+    <span class="pulse"></span>
+    <span>Live scheduler</span>
+    <span id="active-region-badge" class="region-badge">—</span>
+  </div>
+  <div id="clock">00:00:00</div>
+</header>
+
+<!-- ===================== MAIN ===================== -->
+<div class="page">
+
+  <!-- Metric cards -->
+  <div class="section grid-4">
+    <div class="card metric-card">
+      <div class="label">Carbon intensity</div>
+      <div class="value" id="m-carbon">—</div>
+      <div class="sub">gCO₂eq/kWh · active region</div>
+    </div>
+    <div class="card metric-card">
+      <div class="label">Cost / hr</div>
+      <div class="value c-blue" id="m-cost">—</div>
+      <div class="sub">active region compute cost</div>
+    </div>
+    <div class="card metric-card">
+      <div class="label">CO₂ saved (session)</div>
+      <div class="value c-green" id="m-co2">0.000 kg</div>
+      <div class="sub">vs always-on us-east1 baseline</div>
+    </div>
+    <div class="card metric-card">
+      <div class="label">Cost saved (session)</div>
+      <div class="value c-purple" id="m-csaved">$0.0000</div>
+      <div class="sub">vs always-on us-east1 baseline</div>
+    </div>
+  </div>
+
+  <!-- Controls -->
+  <div class="section card">
+    <div class="sec-header">
+      <div class="sec-title"><span class="sec-dot"></span>Scheduler constraints</div>
+      <div style="display:flex;gap:8px;">
+        <button id="pause-btn" onclick="togglePause()">Pause scheduler</button>
+        <button class="danger" onclick="resetSession()">Reset session</button>
+      </div>
+    </div>
+    <div class="controls-grid">
+      <div class="ctrl-group">
+        <label>Budget limit ($/hr)</label>
+        <div class="ctrl-row">
+          <input type="range" id="sl-budget" min="0.040" max="0.070" step="0.001" value="0.060"
+                 oninput="updateBudgetLabel()" onchange="pushConstraints()">
+          <span class="ctrl-val" id="lbl-budget">$0.060</span>
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <label>Latency SLA (ms)</label>
+        <div class="ctrl-row">
+          <input type="range" id="sl-latency" min="20" max="150" step="1" value="80"
+                 oninput="updateLatencyLabel()" onchange="pushConstraints()">
+          <span class="ctrl-val" id="lbl-latency">80 ms</span>
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <label>Carbon weight (<span id="cw-pct">70</span>%) · cost weight (<span id="pw-pct">30</span>%)</label>
+        <div class="ctrl-row">
+          <input type="range" id="sl-carbon-w" min="0.1" max="0.9" step="0.1" value="0.7"
+                 oninput="updateWeightLabel()" onchange="pushConstraints()">
+          <span class="ctrl-val" id="lbl-carbon-w">0.7 / 0.3</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Charts -->
+  <div class="section grid-2">
+    <div class="card">
+      <div class="sec-header">
+        <div class="sec-title"><span class="sec-dot"></span>Carbon intensity — all regions</div>
+        <div id="legend-carbon" style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;"></div>
+      </div>
+      <div class="chart-wrap"><canvas id="chart-carbon" role="img"
+        aria-label="Line chart of carbon intensity over time for all regions"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="sec-header">
+        <div class="sec-title"><span class="sec-dot"></span>Cost/hr — all regions</div>
+        <div id="legend-cost" style="display:flex;gap:10px;flex-wrap:wrap;font-size:11px;"></div>
+      </div>
+      <div class="chart-wrap"><canvas id="chart-cost" role="img"
+        aria-label="Line chart of hourly cost over time for all regions"></canvas></div>
+    </div>
+  </div>
+
+  <!-- Region table -->
+  <div class="section card">
+    <div class="sec-header">
+      <div class="sec-title"><span class="sec-dot"></span>Region status</div>
+      <div style="font-size:11px;color:var(--muted);" id="data-source-note"></div>
+    </div>
+    <table class="rtable">
+      <thead>
+        <tr>
+          <th>Region</th>
+          <th>Carbon (gCO₂/kWh)</th>
+          <th>Cost/hr</th>
+          <th>Latency</th>
+          <th>Eligible</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody id="region-table-body"></tbody>
+    </table>
+  </div>
+
+  <!-- Migration log -->
+  <div class="section card">
+    <div class="sec-header">
+      <div class="sec-title"><span class="sec-dot"></span>Migration log</div>
+      <div id="migration-count" style="font-size:11px;color:var(--muted);"></div>
+    </div>
+    <div class="log-scroll" id="migration-log"></div>
+  </div>
+
+</div><!-- /page -->
+
+<!-- Status bar -->
+<div class="status-bar">
+  <span id="sb-source">Source: mock</span>
+  <span id="sb-interval">Refresh: 5s</span>
+  <span id="sb-migrations">Migrations: 0</span>
+  <span>Backend: <span id="sb-backend" style="color:var(--green)">connected</span></span>
+  <span style="margin-left:auto;">CarbonShift v1.0 · carbon-aware K8s scheduler</span>
+</div>
+
+<script>
+/* ================================================================
+   Configuration
+================================================================ */
+const API = "http://localhost:5000";
+const REFRESH_MS = 5000;
+
+const REGION_COLORS = {
+  "eu-north1":     "#22c55e",
+  "us-west1":      "#3b82f6",
+  "europe-west1":  "#8b5cf6",
+  "us-central1":   "#f59e0b",
+  "asia-east1":    "#ef4444",
+  "us-east1":      "#64748b",
+};
+
+/* ================================================================
+   State
+================================================================ */
+let paused = false;
+let carbonChart, costChart;
+let timeLabels = [];
+let regionSeries = {};  // regionId -> {carbon: [], cost: []}
+let allRegionIds = [];
+
+/* ================================================================
+   Chart setup
+================================================================ */
+function mkDataset(rid, field) {
+  return {
+    label: rid,
+    data: [],
+    borderColor: REGION_COLORS[rid] || "#888",
+    backgroundColor: "transparent",
+    borderWidth: 2,
+    borderDash: field === "cost" ? [4, 2] : [],
+    pointRadius: 2,
+    tension: 0.35,
+  };
+}
+
+function initCharts() {
+  const sharedOpts = {
+    responsive: true,
+    maintainAspectRatio: false,
+    interaction: { mode: "index", intersect: false },
+    plugins: { legend: { display: false } },
+    scales: {
+      x: { ticks: { font: { size: 10 }, maxTicksLimit: 10, color: "#64748b" },
+           grid: { color: "rgba(30,58,95,0.5)" } },
+      y: { ticks: { font: { size: 10 }, color: "#64748b" },
+           grid: { color: "rgba(30,58,95,0.5)" } },
+    },
+  };
+  carbonChart = new Chart(document.getElementById("chart-carbon"), {
+    type: "line", data: { labels: [], datasets: [] },
+    options: { ...sharedOpts, scales: { ...sharedOpts.scales,
+      y: { ...sharedOpts.scales.y, title: { display: true, text: "gCO₂/kWh",
+           font: { size: 10 }, color: "#64748b" } } } },
+  });
+  costChart = new Chart(document.getElementById("chart-cost"), {
+    type: "line", data: { labels: [], datasets: [] },
+    options: { ...sharedOpts, scales: { ...sharedOpts.scales,
+      y: { ...sharedOpts.scales.y, title: { display: true, text: "$/hr",
+           font: { size: 10 }, color: "#64748b" } } } },
+  });
+}
+
+function buildLegend(containerId, rids) {
+  const el = document.getElementById(containerId);
+  el.innerHTML = rids.map(rid => `
+    <span style="display:flex;align-items:center;gap:4px;color:#94a3b8;">
+      <span style="width:12px;height:3px;background:${REGION_COLORS[rid]||'#888'};
+                  border-radius:2px;display:inline-block;"></span>
+      ${rid.split("-").slice(-1)[0]}
+    </span>
+  `).join("");
+}
+
+/* ================================================================
+   Data fetch + render cycle
+================================================================ */
+async function fetchAndRender() {
+  try {
+    const [sumRes, metricsRes, regionsRes, logRes] = await Promise.all([
+      fetch(`${API}/summary`),
+      fetch(`${API}/metrics?limit=60`),
+      fetch(`${API}/regions`),
+      fetch(`${API}/migration-log`),
+    ]);
+
+    if (!sumRes.ok) throw new Error("API error");
+
+    const summary = await sumRes.json();
+    const metrics = await metricsRes.json();
+    const regData = await regionsRes.json();
+    const logData = await logRes.json();
+
+    renderSummary(summary);
+    renderMetrics(metrics.data);
+    renderRegionTable(regData.regions);
+    renderMigrationLog(logData.events);
+
+    document.getElementById("sb-backend").textContent = "connected";
+    document.getElementById("sb-backend").style.color = "var(--green)";
+
+  } catch (e) {
+    document.getElementById("sb-backend").textContent = "offline — using mock";
+    document.getElementById("sb-backend").style.color = "var(--red)";
+    renderMockData();
+  }
+}
+
+/* ---- Summary cards ---- */
+function renderSummary(s) {
+  const carbon = s.carbon_intensity;
+  const carbonEl = document.getElementById("m-carbon");
+  carbonEl.textContent = carbon !== null ? Math.round(carbon) : "—";
+  carbonEl.className = "value " + carbonClass(carbon);
+
+  document.getElementById("m-cost").textContent =
+    s.cost_per_hr !== null ? `$${s.cost_per_hr.toFixed(4)}` : "—";
+  document.getElementById("m-co2").textContent =
+    `${s.total_co2_saved_kg.toFixed(3)} kg`;
+  document.getElementById("m-csaved").textContent =
+    `$${s.total_cost_saved.toFixed(4)}`;
+
+  document.getElementById("active-region-badge").textContent =
+    s.current_region || "—";
+
+  document.getElementById("sb-source").textContent =
+    `Source: ${s.data_source}`;
+  document.getElementById("sb-migrations").textContent =
+    `Migrations: ${s.migration_count}`;
+  document.getElementById("migration-count").textContent =
+    `${s.migration_count} total`;
+
+  paused = s.scheduler_paused;
+  const btn = document.getElementById("pause-btn");
+  btn.textContent = paused ? "Resume scheduler" : "Pause scheduler";
+  btn.className = paused ? "active" : "";
+}
+
+/* ---- Time-series charts ---- */
+function renderMetrics(dataPoints) {
+  if (!dataPoints || dataPoints.length === 0) return;
+
+  // Discover all region ids
+  const firstPoint = dataPoints[0];
+  if (firstPoint && firstPoint.regions) {
+    const rids = Object.keys(firstPoint.regions);
+    if (rids.length && rids.length !== allRegionIds.length) {
+      allRegionIds = rids;
+      // Re-build datasets
+      carbonChart.data.datasets = rids.map(rid => mkDataset(rid, "carbon"));
+      costChart.data.datasets   = rids.map(rid => mkDataset(rid, "cost"));
+      buildLegend("legend-carbon", rids);
+      buildLegend("legend-cost", rids);
+    }
+  }
+
+  // Fill data
+  const labels = dataPoints.map(p => p.time_label);
+  carbonChart.data.labels = labels;
+  costChart.data.labels   = labels;
+
+  allRegionIds.forEach((rid, i) => {
+    const carbons = dataPoints.map(p => p.regions[rid]?.carbon ?? null);
+    const costs   = dataPoints.map(p => p.regions[rid]?.cost   ?? null);
+    if (carbonChart.data.datasets[i]) carbonChart.data.datasets[i].data = carbons;
+    if (costChart.data.datasets[i])   costChart.data.datasets[i].data   = costs;
+  });
+
+  carbonChart.update("none");
+  costChart.update("none");
+}
+
+/* ---- Region table ---- */
+function renderRegionTable(regions) {
+  const tbody = document.getElementById("region-table-body");
+  tbody.innerHTML = regions.map(r => `
+    <tr class="${r.active ? "active-row" : ""}">
+      <td>
+        <span style="color:${REGION_COLORS[r.region_id]||'#888'};margin-right:6px;">●</span>
+        <strong>${r.region_id}</strong>
+        <div style="font-size:11px;color:var(--muted)">${r.display_name}</div>
+      </td>
+      <td class="${carbonClass(r.carbon_intensity)}" style="font-family:var(--mono);font-weight:600">
+        ${Math.round(r.carbon_intensity)}
+      </td>
+      <td style="font-family:var(--mono)">$${r.cost_per_hr.toFixed(4)}</td>
+      <td style="font-family:var(--mono)">${r.latency_ms} ms</td>
+      <td>
+        <span class="badge ${r.eligible ? 'ok' : 'no'}">
+          ${r.eligible ? '✓ yes' : '✗ no'}
+        </span>
+      </td>
+      <td>
+        ${r.active
+          ? '<span class="badge ok" style="background:#0d3d1a;">▶ active</span>'
+          : '<span style="color:var(--muted);font-size:12px;">standby</span>'}
+        <span class="badge ${r.source === 'live' ? 'live' : 'mock'}" style="margin-left:4px">
+          ${r.source}
+        </span>
+      </td>
+    </tr>
+  `).join("");
+}
+
+/* ---- Migration log ---- */
+function renderMigrationLog(events) {
+  const el = document.getElementById("migration-log");
+  if (!events || events.length === 0) {
+    el.innerHTML = '<div style="color:var(--muted);padding:8px 0;font-size:12px;">No migrations yet.</div>';
+    return;
+  }
+  el.innerHTML = events.map(e => {
+    const ts = new Date(e.timestamp * 1000).toLocaleTimeString();
+    const cDelta = e.carbon_delta > 0
+      ? `<span class="c-green">-${e.carbon_delta} gCO₂</span>`
+      : `<span class="c-red">+${Math.abs(e.carbon_delta)} gCO₂</span>`;
+    const pDelta = e.cost_delta > 0
+      ? `<span class="c-green">-$${e.cost_delta.toFixed(4)}</span>`
+      : `<span class="c-amber">+$${Math.abs(e.cost_delta).toFixed(4)}</span>`;
+    return `
+      <div class="log-entry">
+        <span class="log-ts">${ts}</span>
+        <span>
+          <span style="color:var(--muted)">${e.from_region}</span>
+          <span class="log-arrow"> → </span>
+          <strong style="color:var(--green)">${e.to_region}</strong>
+          <span style="color:var(--muted);margin-left:4px;font-size:11px">${e.reason}</span>
+        </span>
+        <span class="log-delta">${cDelta} &nbsp; ${pDelta}/hr</span>
+      </div>`;
+  }).join("");
+}
+
+/* ================================================================
+   Mock data fallback (works without backend)
+================================================================ */
+const MOCK_REGIONS = [
+  { region_id:"eu-north1",    display_name:"Finland",      base_carbon:85,  cost_per_hr:0.061, latency_ms:42  },
+  { region_id:"us-west1",     display_name:"Oregon",       base_carbon:180, cost_per_hr:0.052, latency_ms:28  },
+  { region_id:"europe-west1", display_name:"Belgium",      base_carbon:215, cost_per_hr:0.053, latency_ms:38  },
+  { region_id:"us-central1",  display_name:"Iowa",         base_carbon:410, cost_per_hr:0.048, latency_ms:22  },
+  { region_id:"asia-east1",   display_name:"Taiwan",       base_carbon:550, cost_per_hr:0.045, latency_ms:95  },
+  { region_id:"us-east1",     display_name:"S. Carolina",  base_carbon:490, cost_per_hr:0.046, latency_ms:18  },
+];
+let mockActiveRegion = "eu-north1";
+let mockMigrations = [];
+let mockCo2Saved = 0, mockCostSaved = 0;
+let mockMetrics = [];
+const budgetLimit = () => parseFloat(document.getElementById("sl-budget").value);
+const latencySla  = () => parseInt(document.getElementById("sl-latency").value);
+
+function jitter(base, pct = 0.12) {
+  return base * (1 + (Math.random() - 0.5) * 2 * pct);
+}
+
+function renderMockData() {
+  const budget = budgetLimit(), sla = latencySla();
+  const snapshots = MOCK_REGIONS.map(r => ({
+    ...r,
+    carbon_intensity: Math.round(jitter(r.base_carbon)),
+    cost_per_hr:      parseFloat(jitter(r.cost_per_hr).toFixed(4)),
+    eligible: r.cost_per_hr <= budget && r.latency_ms <= sla,
+    source: "mock",
+  }));
+
+  // Pick best eligible
+  const eligible = snapshots.filter(r => r.eligible);
+  if (eligible.length > 0) {
+    const best = eligible.sort((a,b) => a.carbon_intensity - b.carbon_intensity)[0];
+    if (best.region_id !== mockActiveRegion) {
+      const prev = snapshots.find(r => r.region_id === mockActiveRegion);
+      mockMigrations.unshift({
+        timestamp: Date.now()/1000,
+        from_region: mockActiveRegion,
+        to_region: best.region_id,
+        carbon_before: prev?.carbon_intensity || 0,
+        carbon_after: best.carbon_intensity,
+        carbon_delta: (prev?.carbon_intensity || 0) - best.carbon_intensity,
+        cost_before: prev?.cost_per_hr || 0,
+        cost_after: best.cost_per_hr,
+        cost_delta: (prev?.cost_per_hr||0) - best.cost_per_hr,
+        reason: "greener region available",
+      });
+      if (mockMigrations.length > 50) mockMigrations.pop();
+      mockActiveRegion = best.region_id;
+    }
+    mockCo2Saved += Math.max(0, (490 - best.carbon_intensity) * 0.1 / 1000 * REFRESH_MS/3600000);
+    mockCostSaved += Math.max(0, (0.046 - best.cost_per_hr) * REFRESH_MS/3600000);
+  }
+
+  const ts = new Date().toLocaleTimeString();
+  mockMetrics.push({ time_label: ts, regions: Object.fromEntries(
+    snapshots.map(r => [r.region_id, { carbon: r.carbon_intensity, cost: r.cost_per_hr }])
+  )});
+  if (mockMetrics.length > 60) mockMetrics.shift();
+
+  const active = snapshots.find(r => r.region_id === mockActiveRegion);
+  renderSummary({
+    current_region:     mockActiveRegion,
+    carbon_intensity:   active?.carbon_intensity,
+    cost_per_hr:        active?.cost_per_hr,
+    total_co2_saved_kg: mockCo2Saved,
+    total_cost_saved:   mockCostSaved,
+    migration_count:    mockMigrations.length,
+    scheduler_paused:   false,
+    data_source:        "mock",
+  });
+  renderMetrics(mockMetrics);
+  renderRegionTable(snapshots.map(r => ({ ...r, active: r.region_id === mockActiveRegion })));
+  renderMigrationLog(mockMigrations);
+}
+
+/* ================================================================
+   Controls
+================================================================ */
+function updateBudgetLabel()  {
+  document.getElementById("lbl-budget").textContent  = "$" + parseFloat(document.getElementById("sl-budget").value).toFixed(3);
+}
+function updateLatencyLabel() {
+  document.getElementById("lbl-latency").textContent = document.getElementById("sl-latency").value + " ms";
+}
+function updateWeightLabel()  {
+  const cw = parseFloat(document.getElementById("sl-carbon-w").value);
+  document.getElementById("lbl-carbon-w").textContent = `${cw.toFixed(1)} / ${(1-cw).toFixed(1)}`;
+  document.getElementById("cw-pct").textContent = Math.round(cw*100);
+  document.getElementById("pw-pct").textContent = Math.round((1-cw)*100);
+}
+
+async function pushConstraints() {
+  try {
+    await fetch(`${API}/constraints`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        budget_limit:  parseFloat(document.getElementById("sl-budget").value),
+        latency_sla:   parseInt(document.getElementById("sl-latency").value),
+        carbon_weight: parseFloat(document.getElementById("sl-carbon-w").value),
+      }),
+    });
+  } catch (_) {}  // silent if offline
+}
+
+async function togglePause() {
+  paused = !paused;
+  try {
+    await fetch(`${API}/scheduler/pause`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused }),
+    });
+  } catch (_) {}
+  const btn = document.getElementById("pause-btn");
+  btn.textContent = paused ? "Resume scheduler" : "Pause scheduler";
+  btn.className = paused ? "active" : "";
+}
+
+async function resetSession() {
+  try {
+    await fetch(`${API}/scheduler/reset`, { method: "POST" });
+  } catch (_) {}
+  mockCo2Saved = 0; mockCostSaved = 0; mockMigrations = []; mockMetrics = [];
+}
+
+/* ================================================================
+   Helpers
+================================================================ */
+function carbonClass(c) {
+  if (c === null || c === undefined) return "";
+  if (c < 200) return "c-green";
+  if (c < 400) return "c-amber";
+  return "c-red";
+}
+
+function tickClock() {
+  document.getElementById("clock").textContent = new Date().toLocaleTimeString();
+}
+
+/* ================================================================
+   Boot
+================================================================ */
+initCharts();
+tickClock();
+setInterval(tickClock, 1000);
+fetchAndRender();
+setInterval(fetchAndRender, REFRESH_MS);
+</script>
+</body>
+</html>
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          
